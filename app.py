@@ -3,18 +3,65 @@ import requests
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 st.set_page_config(page_title="XAUUSD Funded Signal Bot", layout="centered")
 st.title("🪙 Spot Gold (XAU/USD) Funded Signal App")
 
 API_KEY = "d284f89894e04c2f83ab2b878052abc5"
 
-# Cache data for 60 seconds so typing numbers NEVER burns API credits or crashes!
+# Cache Gold price data for 60 seconds
 @st.cache_data(ttl=60)
 def fetch_gold_data(tf):
     domain = ".".join(["api", "twelvedata", "com"])
     url = f"https://{domain}/time_series?symbol=XAU/USD&interval={tf}&outputsize=100&timezone=Europe/London&apikey={API_KEY}"
     return requests.get(url).json()
+
+# Cache Forex Factory Weekly Calendar JSON for 15 minutes
+@st.cache_data(ttl=900)
+def fetch_ff_news():
+    ff_host = ".".join(["nfs", "faireconomy", "media"])
+    url = f"https://{ff_host}/ff_calendar_thisweek.json"
+    try:
+        res = requests.get(url, timeout=10)
+        return res.json() if res.status_code == 200 else []
+    except Exception:
+        return []
+
+# --- FOREX FACTORY RED FOLDER RADAR (USD HIGH IMPACT) ---
+news_data = fetch_ff_news()
+uk_tz = ZoneInfo("Europe/London")
+now_uk = datetime.now(uk_tz)
+
+usd_red_events = []
+active_danger_event = None
+
+for item in news_data:
+    if item.get("country") == "USD" and item.get("impact") == "High":
+        try:
+            dt_event = datetime.fromisoformat(item["date"]).astimezone(uk_tz)
+            diff_mins = (dt_event - now_uk).total_seconds() / 60.0
+            usd_red_events.append({
+                "Time (UK)": dt_event.strftime("%a %b %d, %H:%M"),
+                "Event": item.get("title", "USD High Impact"),
+                "Forecast": item.get("forecast") or "—",
+                "Previous": item.get("previous") or "—",
+                "dt": dt_event,
+                "mins_away": diff_mins,
+            })
+            if -30 <= diff_mins <= 30:
+                active_danger_event = (item.get("title"), dt_event.strftime("%H:%M UK"), int(round(diff_mins)))
+        except Exception:
+            continue
+
+if active_danger_event:
+    ev_name, ev_time, mins = active_danger_event
+    timing_txt = f"in {mins} mins" if mins > 0 else f"{abs(mins)} mins ago"
+    st.error(
+        f"🚨 **RED FOLDER NEWS DANGER ({ev_time} · {timing_txt}):** **{ev_name} (USD)**! "
+        f"Prop firms often ban trading around red-folder news and spreads spike wildly—stay flat!"
+    )
 
 # Top Controls: Timeframe Selector & Manual Refresh
 top1, top2 = st.columns([2, 1])
@@ -25,6 +72,7 @@ with top2:
     st.write("")
     if st.button("🔄 Refresh Price", use_container_width=True):
         fetch_gold_data.clear()
+        fetch_ff_news.clear()
         st.rerun()
 
 res = fetch_gold_data(timeframe)
@@ -245,6 +293,15 @@ if not signals.empty:
         )
 else:
     st.info(f"No 13/21 EMA crossover found in the last 100 candles on {timeframe}.")
+
+# --- FOREX FACTORY RED FOLDER TABLE ---
+st.divider()
+st.subheader("📰 Forex Factory Red Folder News (USD · This Week)")
+if usd_red_events:
+    news_df = pd.DataFrame(usd_red_events)[["Time (UK)", "Event", "Forecast", "Previous"]]
+    st.dataframe(news_df, use_container_width=True, hide_index=True)
+else:
+    st.info("No remaining Red Folder (High Impact) USD events listed on Forex Factory for this week.")
 
 # Build Live Candlestick Chart (Last 60 Candles)
 chart_df = df.tail(60)
