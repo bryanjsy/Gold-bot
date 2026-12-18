@@ -3,7 +3,7 @@ import requests
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
-from datetime import datetime, timezone
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 st.set_page_config(page_title="XAUUSD Funded Signal Bot", layout="centered")
@@ -18,42 +18,68 @@ def fetch_gold_data(tf):
     url = f"https://{domain}/time_series?symbol=XAU/USD&interval={tf}&outputsize=100&timezone=Europe/London&apikey={API_KEY}"
     return requests.get(url).json()
 
-# Cache Forex Factory Weekly Calendar JSON for 15 minutes
+# Cache Forex Factory This Week + Next Week Calendar JSON for 15 minutes
 @st.cache_data(ttl=900)
 def fetch_ff_news():
     ff_host = ".".join(["nfs", "faireconomy", "media"])
-    url = f"https://{ff_host}/ff_calendar_thisweek.json"
-    try:
-        res = requests.get(url, timeout=10)
-        return res.json() if res.status_code == 200 else []
-    except Exception:
-        return []
+    events = []
+    for file_name in ["ff_calendar_thisweek.json", "ff_calendar_nextweek.json"]:
+        url = f"https://{ff_host}/{file_name}"
+        try:
+            res = requests.get(url, timeout=10)
+            if res.status_code == 200 and isinstance(res.json(), list):
+                events.extend(res.json())
+        except Exception:
+            continue
+    return events
 
-# --- FOREX FACTORY RED FOLDER RADAR (USD HIGH IMPACT) ---
+# --- FOREX FACTORY UPCOMING RED FOLDER RADAR (USD HIGH IMPACT) ---
 news_data = fetch_ff_news()
 uk_tz = ZoneInfo("Europe/London")
 now_uk = datetime.now(uk_tz)
 
-usd_red_events = []
+upcoming_red_events = []
 active_danger_event = None
+seen_keys = set()
 
 for item in news_data:
     if item.get("country") == "USD" and item.get("impact") == "High":
         try:
             dt_event = datetime.fromisoformat(item["date"]).astimezone(uk_tz)
             diff_mins = (dt_event - now_uk).total_seconds() / 60.0
-            usd_red_events.append({
-                "Time (UK)": dt_event.strftime("%a %b %d, %H:%M"),
-                "Event": item.get("title", "USD High Impact"),
-                "Forecast": item.get("forecast") or "—",
-                "Previous": item.get("previous") or "—",
-                "dt": dt_event,
-                "mins_away": diff_mins,
-            })
-            if -30 <= diff_mins <= 30:
-                active_danger_event = (item.get("title"), dt_event.strftime("%H:%M UK"), int(round(diff_mins)))
+            unique_key = (item.get("title"), dt_event.isoformat())
+
+            # Only include events happening now (-30 mins) or in the future
+            if diff_mins >= -30 and unique_key not in seen_keys:
+                seen_keys.add(unique_key)
+                if diff_mins <= 30:
+                    countdown = "🚨 LIVE / IMMINENT"
+                elif diff_mins < 60:
+                    countdown = f"In {int(round(diff_mins))}m"
+                elif diff_mins < 1440:
+                    hrs = int(diff_mins // 60)
+                    mins = int(diff_mins % 60)
+                    countdown = f"In {hrs}h {mins}m"
+                else:
+                    days = int(diff_mins // 1440)
+                    hrs = int((diff_mins % 1440) // 60)
+                    countdown = f"In {days}d {hrs}h"
+
+                upcoming_red_events.append({
+                    "Time (UK)": dt_event.strftime("%a %b %d, %H:%M"),
+                    "Countdown": countdown,
+                    "Event": item.get("title", "USD High Impact"),
+                    "Forecast": item.get("forecast") or "—",
+                    "Previous": item.get("previous") or "—",
+                    "dt": dt_event,
+                })
+
+                if -30 <= diff_mins <= 30:
+                    active_danger_event = (item.get("title"), dt_event.strftime("%H:%M UK"), int(round(diff_mins)))
         except Exception:
             continue
+
+upcoming_red_events.sort(key=lambda x: x["dt"])
 
 if active_danger_event:
     ev_name, ev_time, mins = active_danger_event
@@ -294,14 +320,14 @@ if not signals.empty:
 else:
     st.info(f"No 13/21 EMA crossover found in the last 100 candles on {timeframe}.")
 
-# --- FOREX FACTORY RED FOLDER TABLE ---
+# --- UPCOMING FOREX FACTORY RED FOLDER TABLE ---
 st.divider()
-st.subheader("📰 Forex Factory Red Folder News (USD · This Week)")
-if usd_red_events:
-    news_df = pd.DataFrame(usd_red_events)[["Time (UK)", "Event", "Forecast", "Previous"]]
+st.subheader("📰 Upcoming Forex Factory Red Folder News (USD)")
+if upcoming_red_events:
+    news_df = pd.DataFrame(upcoming_red_events)[["Time (UK)", "Countdown", "Event", "Forecast", "Previous"]]
     st.dataframe(news_df, use_container_width=True, hide_index=True)
 else:
-    st.info("No remaining Red Folder (High Impact) USD events listed on Forex Factory for this week.")
+    st.info("No upcoming Red Folder (High Impact) USD events published yet—Forex Factory posts next week's schedule over the weekend.")
 
 # Build Live Candlestick Chart (Last 60 Candles)
 chart_df = df.tail(60)
