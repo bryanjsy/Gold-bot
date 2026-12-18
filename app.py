@@ -6,17 +6,21 @@ import plotly.graph_objects as go
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-st.set_page_config(page_title="Vest Markets Funded Signal Bot", layout="centered")
-st.title("📊 Vest Markets Funded Signal App")
+st.set_page_config(page_title="Vest Markets Signal Bot", layout="centered")
+st.title("📊 Funded Signal App (Gold, Bitcoin & NASDAQ)")
 
-API_KEY = "d284f89894e04c2f83ab2b878052abc5"
-
-# Cache price data for 60 seconds
-@st.cache_data(ttl=60)
+# Cache Vest Markets candle data for 30 seconds (Free, unlimited, exact Vest prices)
+@st.cache_data(ttl=30)
 def fetch_market_data(sym, tf):
-    domain = ".".join(["api", "twelvedata", "com"])
-    url = f"https://{domain}/time_series?symbol={sym}&interval={tf}&outputsize=100&timezone=Europe/London&apikey={API_KEY}"
-    return requests.get(url).json()
+    tf_map = {"5min": "5m", "15min": "15m", "1h": "1h", "4h": "4h"}
+    vest_tf = tf_map.get(tf, "15m")
+    vest_host = ".".join(["server-prod", "hz", "vestmarkets", "com"])
+    url = f"https://{vest_host}/v2/klines?symbol={sym}&interval={vest_tf}&limit=100"
+    try:
+        res = requests.get(url, timeout=10)
+        return res.json() if res.status_code == 200 else []
+    except Exception:
+        return []
 
 # Cache Forex Factory This Week + Next Week Calendar JSON for 15 minutes
 @st.cache_data(ttl=900)
@@ -85,19 +89,19 @@ if active_danger_event:
     timing_txt = f"in {mins} mins" if mins > 0 else f"{abs(mins)} mins ago"
     st.error(
         f"🚨 **RED FOLDER NEWS DANGER ({ev_time} · {timing_txt}):** **{ev_name} (USD)**! "
-        f"Vest drops leverage to 3x–5x around major news—stay flat!"
+        f"Prop firms often ban trading around red-folder news and spreads spike wildly—stay flat!"
     )
 
-# Top Controls: Vest Markets Selector, Timeframe & Manual Refresh
+# Top Controls: Market Selector, Timeframe Selector & Manual Refresh
 market_labels = {
-    "NDX": "📈 NAS100-PERP (NDX)",
-    "XAU/USD": "🪙 GOLD-PERP (XAU/USD)",
-    "BTC/USD": "₿ BTC-PERP (BTC/USD)",
+    "GOLD-PERP": "🪙 Gold (GOLD-PERP)",
+    "BTC-PERP": "₿ Bitcoin (BTC-PERP)",
+    "NAS100-PERP": "📈 NASDAQ (NAS100-PERP)",
 }
 
-top1, top2, top3 = st.columns([1.6, 1.1, 0.9])
+top1, top2, top3 = st.columns([1.4, 1.2, 1])
 with top1:
-    market_choice = st.selectbox("Vest Market", list(market_labels.keys()), format_func=lambda x: market_labels[x])
+    market_choice = st.selectbox("Market", list(market_labels.keys()), format_func=lambda x: market_labels[x])
 with top2:
     timeframe = st.selectbox("Timeframe", ["15min", "5min", "1h", "4h"], index=0)
 with top3:
@@ -108,23 +112,18 @@ with top3:
         fetch_ff_news.clear()
         st.rerun()
 
-# Price decimals & MT5 standard lot multipliers
-decimals = 2
-lot_multipliers = {
-    "NDX": 1.0,
-    "XAU/USD": 100.0,
-    "BTC/USD": 1.0,
-}
-contract_size = lot_multipliers[market_choice]
+# Contract multiplier: Gold 1 lot = 100 oz; Bitcoin & NASDAQ 1 lot = 1 unit
+contract_size = 100.0 if market_choice == "GOLD-PERP" else 1.0
 
-res = fetch_market_data(market_choice, timeframe)
+raw_klines = fetch_market_data(market_choice, timeframe)
 
-if "values" not in res:
-    st.error(f"Data error: {res.get('message', 'Check your API key or wait 1 minute for rate limit.')}")
+if not raw_klines or not isinstance(raw_klines, list):
+    st.error("Could not reach Vest Markets live feed right now. Tap Refresh in a few seconds.")
     st.stop()
 
-df = pd.DataFrame(res["values"])
-df["datetime"] = pd.to_datetime(df["datetime"])
+# Parse Vest Markets klines: [openTime, open, high, low, close, volume, closeTime, quoteVolume, trades]
+df = pd.DataFrame(raw_klines, columns=["open_time", "open", "high", "low", "close", "volume", "close_time", "quote_vol", "trades"])
+df["datetime"] = pd.to_datetime(df["open_time"], unit="ms", utc=True).dt.tz_convert("Europe/London")
 df = df.sort_values("datetime").set_index("datetime")
 for col in ["open", "high", "low", "close"]:
     df[col] = df[col].astype(float)
@@ -155,7 +154,7 @@ current_price = float(df.iloc[-1]["close"])
 current_ema13 = float(df.iloc[-1]["EMA13"])
 current_ema21 = float(df.iloc[-1]["EMA21"])
 
-st.metric(f"Live {market_labels[market_choice]} ({timeframe})", f"${current_price:,.{decimals}f}")
+st.metric(f"Live {market_labels[market_choice]} ({timeframe})", f"${current_price:,.2f}")
 st.divider()
 
 entry = sl = be = tp = reentry_price = None
@@ -170,9 +169,9 @@ if not signals.empty:
     after_df = df.loc[last_sig.name :].iloc[1:]
 
     if sig_type == "BUY":
-        sl = round(entry - (1.5 * atr), decimals)
-        be = round(entry + (1.5 * atr), decimals)
-        tp = round(entry + (3.0 * atr), decimals)
+        sl = round(entry - (1.5 * atr), 2)
+        be = round(entry + (1.5 * atr), 2)
+        tp = round(entry + (3.0 * atr), 2)
 
         hit_tp = not after_df.empty and after_df["high"].max() >= tp
         hit_sl = not after_df.empty and after_df["low"].min() <= sl
@@ -181,9 +180,9 @@ if not signals.empty:
 
         st.subheader(f"🟢 LAST SIGNAL: BUY (Triggered {sig_time})")
     else:
-        sl = round(entry + (1.5 * atr), decimals)
-        be = round(entry - (1.5 * atr), decimals)
-        tp = round(entry - (3.0 * atr), decimals)
+        sl = round(entry + (1.5 * atr), 2)
+        be = round(entry - (1.5 * atr), 2)
+        tp = round(entry - (3.0 * atr), 2)
 
         hit_tp = not after_df.empty and after_df["low"].min() <= tp
         hit_sl = not after_df.empty and after_df["high"].max() >= sl
@@ -197,21 +196,21 @@ if not signals.empty:
     elif hit_sl and not hit_be:
         st.error("❌ TRADE CLOSED: Stop Loss (SL) was hit. Wait for the next crossover.")
     elif hit_be:
-        st.warning(f"🛡️ ACTION: Break-Even Triggered! Move your Stop Loss to Entry (${entry:,.{decimals}f}).")
+        st.warning(f"🛡️ ACTION: Break-Even Triggered! Move your Stop Loss to Entry (${entry:,.2f}).")
     else:
         st.info("⏳ TRADE ACTIVE: Waiting for price to reach Break-Even or Take Profit.")
 
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Entry Price", f"${entry:,.{decimals}f}")
-    col2.metric("Stop Loss (SL)", f"${sl:,.{decimals}f}")
-    col3.metric("Set BE At", f"${be:,.{decimals}f}")
-    col4.metric("Take Profit (TP)", f"${tp:,.{decimals}f}")
+    col1.metric("Entry Price", f"${entry:,.2f}")
+    col2.metric("Stop Loss (SL)", f"${sl:,.2f}")
+    col3.metric("Set BE At", f"${be:,.2f}")
+    col4.metric("Take Profit (TP)", f"${tp:,.2f}")
 
     # Smart Re-Entry & Next Signal Advisor
     st.divider()
     st.subheader("🎯 Re-Entry & Next Signal Advisor")
 
-    pullback_target = round((current_ema13 + entry) / 2.0, decimals)
+    pullback_target = round((current_ema13 + entry) / 2.0, 2)
     chase_buffer = 0.5 * atr
     ema_gap = abs(current_ema13 - current_ema21)
 
@@ -219,107 +218,120 @@ if not signals.empty:
         next_dir = "SELL" if sig_type == "BUY" else "BUY"
         st.error(
             f"🚫 **DO NOT RE-ENTER:** This setup is over or trend momentum has broken. "
-            f"**Next Signal Watch:** Watching for the next **{next_dir}** crossover (EMA 13 and EMA 21 are currently **${ema_gap:,.{decimals}f}** apart—a new signal triggers as soon as they cross on a closed candle)."
+            f"**Next Signal Watch:** Watching for the next **{next_dir}** crossover (EMA 13 and EMA 21 are currently **${ema_gap:,.2f}** apart—a new signal triggers as soon as they cross on a closed candle)."
         )
     elif sig_type == "BUY":
         if current_price <= entry + chase_buffer and current_price > sl + (0.3 * atr):
             st.success(
-                f"✅ **SAFE TO ENTER NOW (${current_price:,.{decimals}f}):** Price is still right in the Buy zone and the 13/21 EMA uptrend is intact. "
-                f"Enter now with SL at **${sl:,.{decimals}f}** and TP at **${tp:,.{decimals}f}**."
+                f"✅ **SAFE TO ENTER NOW (${current_price:,.2f}):** Price is still right in the Buy zone and the 13/21 EMA uptrend is intact. "
+                f"Enter now with SL at **${sl:,.2f}** and TP at **${tp:,.2f}**."
             )
         elif current_price > entry + chase_buffer:
             reentry_price = pullback_target
             st.warning(
-                f"⏳ **DO NOT CHASE — WAIT FOR PULLBACK TO ${reentry_price:,.{decimals}f}:** Price has already moved too far up. "
-                f"**When to enter:** Set a Buy Limit (0% Maker Fee on Vest!) at **${reentry_price:,.{decimals}f}** while staying above SL (**${sl:,.{decimals}f}**)."
+                f"⏳ **DO NOT CHASE — WAIT FOR PULLBACK TO ${reentry_price:,.2f}:** Price has already moved too far up. "
+                f"**When to enter:** Set a Buy Limit or wait for price to dip back to **${reentry_price:,.2f}** (near the 13 EMA) while staying above SL (**${sl:,.2f}**)."
             )
         else:
             st.error(
-                f"⚠️ **UNSAFE — TOO CLOSE TO STOP LOSS:** Price (${current_price:,.{decimals}f}) is dangerously close to SL (${sl:,.{decimals}f}). "
-                f"**When to enter:** Wait for price to recover above **${entry:,.{decimals}f}** before entering."
+                f"⚠️ **UNSAFE — TOO CLOSE TO STOP LOSS:** Price (${current_price:,.2f}) is dangerously close to SL (${sl:,.2f}). "
+                f"**When to enter:** Wait for price to recover above **${entry:,.2f}** before entering."
             )
     else:  # SELL
         if current_price >= entry - chase_buffer and current_price < sl - (0.3 * atr):
             st.success(
-                f"✅ **SAFE TO ENTER NOW (${current_price:,.{decimals}f}):** Price is still right in the Sell zone and the 13/21 EMA downtrend is intact. "
-                f"Enter now with SL at **${sl:,.{decimals}f}** and TP at **${tp:,.{decimals}f}**."
+                f"✅ **SAFE TO ENTER NOW (${current_price:,.2f}):** Price is still right in the Sell zone and the 13/21 EMA downtrend is intact. "
+                f"Enter now with SL at **${sl:,.2f}** and TP at **${tp:,.2f}**."
             )
         elif current_price < entry - chase_buffer:
             reentry_price = pullback_target
             st.warning(
-                f"⏳ **DO NOT CHASE — WAIT FOR PULLBACK TO ${reentry_price:,.{decimals}f}:** Price has already dropped too far. "
-                f"**When to enter:** Set a Sell Limit (0% Maker Fee on Vest!) at **${reentry_price:,.{decimals}f}** while staying below SL (**${sl:,.{decimals}f}**)."
+                f"⏳ **DO NOT CHASE — WAIT FOR PULLBACK TO ${reentry_price:,.2f}:** Price has already dropped too far. "
+                f"**When to enter:** Set a Sell Limit or wait for price to bounce back up to **${reentry_price:,.2f}** (near the 13 EMA) while staying below SL (**${sl:,.2f}**)."
             )
         else:
             st.error(
-                f"⚠️ **UNSAFE — TOO CLOSE TO STOP LOSS:** Price (${current_price:,.{decimals}f}) is dangerously close to SL (${sl:,.{decimals}f}). "
-                f"**When to enter:** Wait for price to drop back below **${entry:,.{decimals}f}** before entering."
+                f"⚠️ **UNSAFE — TOO CLOSE TO STOP LOSS:** Price (${current_price:,.2f}) is dangerously close to SL (${sl:,.2f}). "
+                f"**When to enter:** Wait for price to drop back below **${entry:,.2f}** before entering."
             )
 
-    # Vest Markets & Funded Account Position Size Guard
+    # Prop Firm / Funded Account Risk & Lot Size Guard
     st.divider()
-    st.subheader("🛡️ Vest Markets Position & Drawdown Guard")
+    st.subheader("🛡️ Funded Account Risk & Lot Size Guard")
 
     f1, f2, f3 = st.columns(3)
     with f1:
         balance = st.number_input("Funded Balance ($)", min_value=100.0, value=10000.0, step=1000.0)
     with f2:
-        max_dd_pct = st.number_input("Max Drawdown Left (%)", min_value=1.0, max_value=15.0, value=6.0, step=0.5)
+        daily_dd_pct = st.number_input("Max Daily Drawdown (%)", min_value=1.0, max_value=15.0, value=3.0, step=0.5)
     with f3:
         risk_pct = st.number_input("Risk Per Trade (%)", min_value=0.1, max_value=5.0, value=0.5, step=0.25)
 
     sl_distance = abs(entry - sl)
     tp_distance = abs(tp - entry)
 
-    max_dd_dollars = balance * (max_dd_pct / 100.0)
+    max_daily_loss = balance * (daily_dd_pct / 100.0)
     target_risk_dollars = balance * (risk_pct / 100.0)
 
-    # Exact Vest Markets Units & Notional USD Size
-    vest_units = round(target_risk_dollars / sl_distance, 4) if sl_distance > 0 else 0.01
-    vest_notional_usd = round(vest_units * current_price, 2)
-
-    # Equivalent MT5 Lot Size
     raw_lots = target_risk_dollars / (sl_distance * contract_size) if sl_distance > 0 else 0.01
     lot_size = max(0.01, round(raw_lots, 2))
 
-    actual_loss = round(vest_units * sl_distance, 2)
-    actual_profit = round(vest_units * tp_distance, 2)
-    trades_to_breach = int(max_dd_dollars // actual_loss) if actual_loss > 0 else 0
+    actual_loss = round(lot_size * sl_distance * contract_size, 2)
+    actual_profit = round(lot_size * tp_distance * contract_size, 2)
+    trades_to_breach = int(max_daily_loss // actual_loss) if actual_loss > 0 else 0
+    pct_of_daily_dd = (actual_loss / max_daily_loss * 100.0) if max_daily_loss > 0 else 100.0
 
     m1, m2, m3 = st.columns(3)
-    m1.metric("Vest Size (Units)", f"{vest_units:,.4f}", f"${vest_notional_usd:,.2f} Notional")
-    m2.metric("Trade Risk ($)", f"-${actual_loss:,.2f}", f"MT5 Eq: {lot_size:.2f} lots", delta_color="inverse")
+    m1.metric("Safe Lot Size", f"{lot_size:.2f} lots")
+    m2.metric("Trade Risk ($)", f"-${actual_loss:,.2f}", f"{pct_of_daily_dd:.0f}% of Daily Limit", delta_color="inverse")
     m3.metric("Target Profit ($)", f"+${actual_profit:,.2f}", f"+{(actual_profit/balance)*100:.2f}% Account")
 
     d1, d2 = st.columns(2)
-    d1.metric("Max Drawdown Buffer", f"${max_dd_dollars:,.2f}")
-    d2.metric("Consecutive Losses Left", f"{trades_to_breach} trades")
+    d1.metric("Max Daily Loss Limit", f"${max_daily_loss:,.2f}")
+    d2.metric("Losses Before Daily Breach", f"{trades_to_breach} trades")
 
-    if actual_loss >= max_dd_dollars:
-        st.error("🚨 DANGER: One Stop Loss at this size will wipe out your remaining Max Drawdown! Do NOT take this trade.")
+    if actual_loss >= max_daily_loss:
+        st.error("🚨 DANGER: One Stop Loss at this lot size will breach your entire Daily Drawdown limit! Do NOT take this trade.")
+    elif pct_of_daily_dd > 50:
+        st.warning("⚠️ HIGH RISK: This single trade risks over 50% of your daily drawdown limit. Consider lowering your risk %.")
     else:
-        st.success(f"✅ VEST SAFE: Enter **{vest_units:,.4f} units** (**${vest_notional_usd:,.2f}** USD size) on Vest. You have **{trades_to_breach}** losses of buffer before hitting your {max_dd_pct}% drawdown limit.")
+        st.success(f"✅ FUNDED SAFE: You can lose {trades_to_breach} trades in a row today before hitting your {daily_dd_pct}% daily drawdown limit.")
 
-    # Optional Consistency Rule Meter (For Prop Firms That Require It)
-    with st.expander("📏 Optional: Consistency Rule Meter (Open if Your Account Has One)", expanded=False):
-        c1, c2 = st.columns(2)
-        with c1:
-            consistency_pct = st.number_input("Consistency Rule (%)", min_value=5.0, max_value=100.0, value=20.0, step=5.0)
-        with c2:
-            target_profit_pct = st.number_input("Profit Target (%)", min_value=1.0, max_value=50.0, value=8.0, step=1.0)
+    # Consistency Rule Meter
+    st.divider()
+    st.subheader("📏 Consistency Rule Meter")
 
-        total_target_dollars = balance * (target_profit_pct / 100.0)
-        max_single_day_profit = total_target_dollars * (consistency_pct / 100.0)
+    c1, c2 = st.columns(2)
+    with c1:
+        consistency_pct = st.number_input("Consistency Rule (%)", min_value=5.0, max_value=100.0, value=20.0, step=5.0)
+    with c2:
+        target_profit_pct = st.number_input("Challenge / Payout Target (%)", min_value=1.0, max_value=50.0, value=5.0, step=1.0)
 
-        cap_usage = min(1.0, actual_profit / max_single_day_profit) if max_single_day_profit > 0 else 1.0
-        st.progress(cap_usage, text=f"TP uses {(actual_profit / max_single_day_profit)*100:.0f}% of a ${max_single_day_profit:,.2f} daily cap")
+    total_target_dollars = balance * (target_profit_pct / 100.0)
+    max_single_day_profit = total_target_dollars * (consistency_pct / 100.0)
+    min_winning_days = int(np.ceil(100.0 / consistency_pct))
 
-        if actual_profit > max_single_day_profit:
-            safe_move = max_single_day_profit / vest_units if vest_units > 0 else 0
-            capped_tp = round(entry + safe_move, decimals) if sig_type == "BUY" else round(entry - safe_move, decimals)
-            st.warning(f"⚠️ Exceeds a {consistency_pct:.0f}% cap (${max_single_day_profit:,.2f}). Set early TP at **${capped_tp:,.{decimals}f}** if your rules enforce consistency.")
-        else:
-            st.success(f"✅ Stays safely under a {consistency_pct:.0f}% consistency cap (${max_single_day_profit:,.2f}).")
+    cap_usage = min(1.0, actual_profit / max_single_day_profit) if max_single_day_profit > 0 else 1.0
+    st.progress(cap_usage, text=f"This Trade's TP uses {(actual_profit / max_single_day_profit)*100:.0f}% of your ${max_single_day_profit:,.2f} daily profit cap")
+
+    cm1, cm2, cm3 = st.columns(3)
+    cm1.metric("Target Profit Goal", f"${total_target_dollars:,.2f}")
+    cm2.metric(f"Max Profit/Day ({consistency_pct:.0f}%)", f"${max_single_day_profit:,.2f}")
+    cm3.metric("Min Winning Days", f"{min_winning_days} days")
+
+    if actual_profit > max_single_day_profit:
+        safe_move = max_single_day_profit / (lot_size * contract_size)
+        capped_tp = round(entry + safe_move, 2) if sig_type == "BUY" else round(entry - safe_move, 2)
+        capped_lots = max(0.01, round(max_single_day_profit / (tp_distance * contract_size), 2))
+        st.warning(
+            f"⚠️ **CONSISTENCY CAP ALERT:** Full TP (+${actual_profit:,.2f}) exceeds your ${max_single_day_profit:,.2f} single-day limit! "
+            f"**What to do:** Either close early / set Take Profit at **${capped_tp:,.2f}**, OR lower your lot size to **{capped_lots:.2f} lots**."
+        )
+    else:
+        st.success(
+            f"✅ **CONSISTENCY SAFE:** Full TP (+${actual_profit:,.2f}) stays under your ${max_single_day_profit:,.2f} limit. "
+            f"**What to do:** Hold to full TP, then stop trading for the day if you hit it!"
+        )
 else:
     st.info(f"No 13/21 EMA crossover found in the last 100 candles on {market_labels[market_choice]} ({timeframe}).")
 
@@ -343,7 +355,7 @@ fig.add_trace(
         high=chart_df["high"],
         low=chart_df["low"],
         close=chart_df["close"],
-        name=f"{market_choice} ({timeframe})",
+        name=f"{market_labels[market_choice]} ({timeframe})",
     )
 )
 
