@@ -24,7 +24,7 @@ def fetch_market_data(sym, tf):
         return {"yf_df": df_yf}
     else:
         domain = ".".join(["api", "twelvedata", "com"])
-        url = f"https://{domain}/time_series?symbol={sym}&interval={tf}&outputsize=100&timezone=Europe/London&apikey={API_KEY}"
+        url = f"https://{domain}/time_series?symbol={sym}&interval={tf}&outputsize=120&timezone=Europe/London&apikey={API_KEY}"
         return requests.get(url).json()
 
 # Cache Forex Factory This Week + Next Week Calendar JSON for 15 minutes
@@ -134,7 +134,12 @@ if market_choice == "NQ=F":
         df.index = df.index.tz_convert("Europe/London")
     if timeframe == "4h":
         df = df.resample("4h").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
-    df = df.tail(100)
+    df = df.tail(120)
+
+    # Auto-align CME NQ=F ($28,126.00) to Vest Markets NAS100-PERP ($28,123.75)
+    nq_offset = st.number_input("NAS100 Spread Offset ($)", value=-2.25, step=0.25, format="%.2f")
+    for col in ["open", "high", "low", "close"]:
+        df[col] = df[col].astype(float) + nq_offset
 else:
     if "values" not in res:
         st.error(f"Data error: {res.get('message', 'Check your API key or wait 1 minute for rate limit.')}")
@@ -145,7 +150,7 @@ else:
     for col in ["open", "high", "low", "close"]:
         df[col] = df[col].astype(float)
 
-# Calculate 13 & 21 EMA + ATR
+# Calculate 13 & 21 EMA + ATR, then drop the first 14 warm-up rows so ATR is never NaN
 df["EMA13"] = df["close"].ewm(span=13, adjust=False).mean()
 df["EMA21"] = df["close"].ewm(span=21, adjust=False).mean()
 df["TR"] = np.maximum(
@@ -153,6 +158,7 @@ df["TR"] = np.maximum(
     np.maximum(abs(df["high"] - df["close"].shift(1)), abs(df["low"] - df["close"].shift(1))),
 )
 df["ATR"] = df["TR"].rolling(14).mean()
+df = df.dropna(subset=["ATR"])
 
 # Find the most recent closed crossover signal
 closed_df = df.iloc[:-1].copy()
