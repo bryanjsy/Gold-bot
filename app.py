@@ -6,17 +6,28 @@ import plotly.graph_objects as go
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-st.set_page_config(page_title="XAUUSD & BTC Funded Signal Bot", layout="centered")
-st.title("📊 Funded Signal App (Gold & Bitcoin)")
+st.set_page_config(page_title="Funded Signal Bot", layout="centered")
+st.title("📊 Funded Signal App (Gold, Bitcoin & NAS100)")
 
 API_KEY = "d284f89894e04c2f83ab2b878052abc5"
 
 # Cache price data for 60 seconds
 @st.cache_data(ttl=60)
 def fetch_market_data(sym, tf):
-    domain = ".".join(["api", "twelvedata", "com"])
-    url = f"https://{domain}/time_series?symbol={sym}&interval={tf}&outputsize=100&timezone=Europe/London&apikey={API_KEY}"
-    return requests.get(url).json()
+    if sym == "NAS100-PERP":
+        tf_map = {"5min": "5m", "15min": "15m", "1h": "1h", "4h": "4h"}
+        vest_tf = tf_map.get(tf, "15m")
+        vest_host = ".".join(["server-prod", "hz", "vestmarkets", "com"])
+        url = f"https://{vest_host}/v2/klines?symbol=NAS100-PERP&interval={vest_tf}&limit=100"
+        try:
+            res = requests.get(url, timeout=10)
+            return {"vest_klines": res.json()} if res.status_code == 200 else {}
+        except Exception:
+            return {}
+    else:
+        domain = ".".join(["api", "twelvedata", "com"])
+        url = f"https://{domain}/time_series?symbol={sym}&interval={tf}&outputsize=100&timezone=Europe/London&apikey={API_KEY}"
+        return requests.get(url).json()
 
 # Cache Forex Factory This Week + Next Week Calendar JSON for 15 minutes
 @st.cache_data(ttl=900)
@@ -89,9 +100,15 @@ if active_danger_event:
     )
 
 # Top Controls: Market Selector, Timeframe Selector & Manual Refresh
-top1, top2, top3 = st.columns([1.4, 1.2, 1])
+market_labels = {
+    "XAU/USD": "🪙 Gold (XAU/USD)",
+    "BTC/USD": "₿ Bitcoin (BTC/USD)",
+    "NAS100-PERP": "📈 NAS100-PERP (Vest Exact)",
+}
+
+top1, top2, top3 = st.columns([1.5, 1.1, 1])
 with top1:
-    market_choice = st.selectbox("Market", ["XAU/USD", "BTC/USD"], format_func=lambda x: "🪙 Gold (XAU/USD)" if x == "XAU/USD" else "₿ Bitcoin (BTC/USD)")
+    market_choice = st.selectbox("Market", list(market_labels.keys()), format_func=lambda x: market_labels[x])
 with top2:
     timeframe = st.selectbox("Timeframe", ["15min", "5min", "1h", "4h"], index=0)
 with top3:
@@ -102,20 +119,30 @@ with top3:
         fetch_ff_news.clear()
         st.rerun()
 
-# Contract multiplier: Gold 1 lot = 100 oz; Bitcoin 1 lot = 1 BTC
+# Contract multiplier: Gold 1 lot = 100 oz; Bitcoin & NAS100 1 lot = 1 unit
 contract_size = 100.0 if market_choice == "XAU/USD" else 1.0
 
 res = fetch_market_data(market_choice, timeframe)
 
-if "values" not in res:
-    st.error(f"Data error: {res.get('message', 'Check your API key or wait 1 minute for rate limit.')}")
-    st.stop()
-
-df = pd.DataFrame(res["values"])
-df["datetime"] = pd.to_datetime(df["datetime"])
-df = df.sort_values("datetime").set_index("datetime")
-for col in ["open", "high", "low", "close"]:
-    df[col] = df[col].astype(float)
+if market_choice == "NAS100-PERP":
+    raw_klines = res.get("vest_klines", [])
+    if not raw_klines or not isinstance(raw_klines, list):
+        st.error("Could not load NAS100-PERP feed right now. Tap Refresh in a few seconds.")
+        st.stop()
+    df = pd.DataFrame(raw_klines, columns=["open_time", "open", "high", "low", "close", "volume", "close_time", "quote_vol", "trades"])
+    df["datetime"] = pd.to_datetime(df["open_time"], unit="ms", utc=True).dt.tz_convert("Europe/London")
+    df = df.sort_values("datetime").set_index("datetime")
+    for col in ["open", "high", "low", "close"]:
+        df[col] = df[col].astype(float)
+else:
+    if "values" not in res:
+        st.error(f"Data error: {res.get('message', 'Check your API key or wait 1 minute for rate limit.')}")
+        st.stop()
+    df = pd.DataFrame(res["values"])
+    df["datetime"] = pd.to_datetime(df["datetime"])
+    df = df.sort_values("datetime").set_index("datetime")
+    for col in ["open", "high", "low", "close"]:
+        df[col] = df[col].astype(float)
 
 # Calculate 13 & 21 EMA + ATR
 df["EMA13"] = df["close"].ewm(span=13, adjust=False).mean()
@@ -143,7 +170,7 @@ current_price = float(df.iloc[-1]["close"])
 current_ema13 = float(df.iloc[-1]["EMA13"])
 current_ema21 = float(df.iloc[-1]["EMA21"])
 
-st.metric(f"Live {market_choice} ({timeframe})", f"${current_price:,.2f}")
+st.metric(f"Live {market_labels[market_choice]} ({timeframe})", f"${current_price:,.2f}")
 st.divider()
 
 entry = sl = be = tp = reentry_price = None
@@ -322,7 +349,7 @@ if not signals.empty:
             f"**What to do:** Hold to full TP, then stop trading for the day if you hit it!"
         )
 else:
-    st.info(f"No 13/21 EMA crossover found in the last 100 candles on {market_choice} ({timeframe}).")
+    st.info(f"No 13/21 EMA crossover found in the last 100 candles on {market_labels[market_choice]} ({timeframe}).")
 
 # --- UPCOMING FOREX FACTORY RED FOLDER TABLE ---
 st.divider()
@@ -344,7 +371,7 @@ fig.add_trace(
         high=chart_df["high"],
         low=chart_df["low"],
         close=chart_df["close"],
-        name=f"{market_choice} ({timeframe})",
+        name=f"{market_labels[market_choice]} ({timeframe})",
     )
 )
 
