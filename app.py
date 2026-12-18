@@ -6,16 +6,16 @@ import plotly.graph_objects as go
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-st.set_page_config(page_title="XAUUSD Funded Signal Bot", layout="centered")
-st.title("🪙 Spot Gold (XAU/USD) Funded Signal App")
+st.set_page_config(page_title="XAUUSD & BTC Funded Signal Bot", layout="centered")
+st.title("📊 Funded Signal App (Gold & Bitcoin)")
 
 API_KEY = "d284f89894e04c2f83ab2b878052abc5"
 
-# Cache Gold price data for 60 seconds
+# Cache price data for 60 seconds
 @st.cache_data(ttl=60)
-def fetch_gold_data(tf):
+def fetch_market_data(sym, tf):
     domain = ".".join(["api", "twelvedata", "com"])
-    url = f"https://{domain}/time_series?symbol=XAU/USD&interval={tf}&outputsize=100&timezone=Europe/London&apikey={API_KEY}"
+    url = f"https://{domain}/time_series?symbol={sym}&interval={tf}&outputsize=100&timezone=Europe/London&apikey={API_KEY}"
     return requests.get(url).json()
 
 # Cache Forex Factory This Week + Next Week Calendar JSON for 15 minutes
@@ -49,7 +49,6 @@ for item in news_data:
             diff_mins = (dt_event - now_uk).total_seconds() / 60.0
             unique_key = (item.get("title"), dt_event.isoformat())
 
-            # Only include events happening now (-30 mins) or in the future
             if diff_mins >= -30 and unique_key not in seen_keys:
                 seen_keys.add(unique_key)
                 if diff_mins <= 30:
@@ -89,19 +88,24 @@ if active_danger_event:
         f"Prop firms often ban trading around red-folder news and spreads spike wildly—stay flat!"
     )
 
-# Top Controls: Timeframe Selector & Manual Refresh
-top1, top2 = st.columns([2, 1])
+# Top Controls: Market Selector, Timeframe Selector & Manual Refresh
+top1, top2, top3 = st.columns([1.4, 1.2, 1])
 with top1:
-    timeframe = st.selectbox("Chart Timeframe", ["15min", "5min", "1h", "4h"], index=0)
+    market_choice = st.selectbox("Market", ["XAU/USD", "BTC/USD"], format_func=lambda x: "🪙 Gold (XAU/USD)" if x == "XAU/USD" else "₿ Bitcoin (BTC/USD)")
 with top2:
+    timeframe = st.selectbox("Timeframe", ["15min", "5min", "1h", "4h"], index=0)
+with top3:
     st.write("")
     st.write("")
-    if st.button("🔄 Refresh Price", use_container_width=True):
-        fetch_gold_data.clear()
+    if st.button("🔄 Refresh", use_container_width=True):
+        fetch_market_data.clear()
         fetch_ff_news.clear()
         st.rerun()
 
-res = fetch_gold_data(timeframe)
+# Contract multiplier: Gold 1 lot = 100 oz ($100 per $1 move); Bitcoin 1 lot = 1 BTC ($1 per $1 move)
+contract_size = 100.0 if market_choice == "XAU/USD" else 1.0
+
+res = fetch_market_data(market_choice, timeframe)
 
 if "values" not in res:
     st.error(f"Data error: {res.get('message', 'Check your API key or wait 1 minute for rate limit.')}")
@@ -139,7 +143,7 @@ current_price = float(df.iloc[-1]["close"])
 current_ema13 = float(df.iloc[-1]["EMA13"])
 current_ema21 = float(df.iloc[-1]["EMA21"])
 
-st.metric(f"Live Spot Gold (XAU/USD · {timeframe})", f"${current_price:,.2f}")
+st.metric(f"Live {market_choice} ({timeframe})", f"${current_price:,.2f}")
 st.divider()
 
 entry = sl = be = tp = reentry_price = None
@@ -203,7 +207,7 @@ if not signals.empty:
         next_dir = "SELL" if sig_type == "BUY" else "BUY"
         st.error(
             f"🚫 **DO NOT RE-ENTER:** This setup is over or trend momentum has broken. "
-            f"**Next Signal Watch:** Watching for the next **{next_dir}** crossover (EMA 13 and EMA 21 are currently **${ema_gap:.2f}** apart—a new signal triggers as soon as they cross on a closed candle)."
+            f"**Next Signal Watch:** Watching for the next **{next_dir}** crossover (EMA 13 and EMA 21 are currently **${ema_gap:,.2f}** apart—a new signal triggers as soon as they cross on a closed candle)."
         )
     elif sig_type == "BUY":
         if current_price <= entry + chase_buffer and current_price > sl + (0.3 * atr):
@@ -258,11 +262,11 @@ if not signals.empty:
     max_daily_loss = balance * (daily_dd_pct / 100.0)
     target_risk_dollars = balance * (risk_pct / 100.0)
 
-    raw_lots = target_risk_dollars / (sl_distance * 100.0) if sl_distance > 0 else 0.01
+    raw_lots = target_risk_dollars / (sl_distance * contract_size) if sl_distance > 0 else 0.01
     lot_size = max(0.01, round(raw_lots, 2))
 
-    actual_loss = round(lot_size * sl_distance * 100.0, 2)
-    actual_profit = round(lot_size * tp_distance * 100.0, 2)
+    actual_loss = round(lot_size * sl_distance * contract_size, 2)
+    actual_profit = round(lot_size * tp_distance * contract_size, 2)
     trades_to_breach = int(max_daily_loss // actual_loss) if actual_loss > 0 else 0
     pct_of_daily_dd = (actual_loss / max_daily_loss * 100.0) if max_daily_loss > 0 else 100.0
 
@@ -305,9 +309,9 @@ if not signals.empty:
     cm3.metric("Min Winning Days", f"{min_winning_days} days")
 
     if actual_profit > max_single_day_profit:
-        safe_move = max_single_day_profit / (lot_size * 100.0)
+        safe_move = max_single_day_profit / (lot_size * contract_size)
         capped_tp = round(entry + safe_move, 2) if sig_type == "BUY" else round(entry - safe_move, 2)
-        capped_lots = max(0.01, round(max_single_day_profit / (tp_distance * 100.0), 2))
+        capped_lots = max(0.01, round(max_single_day_profit / (tp_distance * contract_size), 2))
         st.warning(
             f"⚠️ **CONSISTENCY CAP ALERT:** Full TP (+${actual_profit:,.2f}) exceeds your ${max_single_day_profit:,.2f} single-day limit! "
             f"**What to do:** Either close early / set Take Profit at **${capped_tp:,.2f}**, OR lower your lot size to **{capped_lots:.2f} lots**."
@@ -318,7 +322,7 @@ if not signals.empty:
             f"**What to do:** Hold to full TP, then stop trading for the day if you hit it!"
         )
 else:
-    st.info(f"No 13/21 EMA crossover found in the last 100 candles on {timeframe}.")
+    st.info(f"No 13/21 EMA crossover found in the last 100 candles on {market_choice} ({timeframe}).")
 
 # --- UPCOMING FOREX FACTORY RED FOLDER TABLE ---
 st.divider()
@@ -340,7 +344,7 @@ fig.add_trace(
         high=chart_df["high"],
         low=chart_df["low"],
         close=chart_df["close"],
-        name=f"XAU/USD ({timeframe})",
+        name=f"{market_choice} ({timeframe})",
     )
 )
 
