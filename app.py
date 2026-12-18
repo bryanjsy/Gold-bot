@@ -13,7 +13,7 @@ API_KEY = "d284f89894e04c2f83ab2b878052abc5"
 @st.cache_data(ttl=60)
 def fetch_gold_data(tf):
     domain = ".".join(["api", "twelvedata", "com"])
-    url = f"https://{domain}/time_series?symbol=XAU/USD&interval={tf}&outputsize=100&apikey={API_KEY}"
+    url = f"https://{domain}/time_series?symbol=XAU/USD&interval={tf}&outputsize=100&timezone=Europe/London&apikey={API_KEY}"
     return requests.get(url).json()
 
 # Top Controls: Timeframe Selector & Manual Refresh
@@ -73,7 +73,7 @@ entry = sl = be = tp = reentry_price = None
 if not signals.empty:
     last_sig = signals.iloc[-1]
     sig_type = last_sig["Signal"]
-    sig_time = last_sig.name.strftime("%b %d, %H:%M UTC")
+    sig_time = last_sig.name.strftime("%b %d, %H:%M UK")
     entry = float(last_sig["close"])
     atr = float(last_sig["ATR"])
 
@@ -222,3 +222,61 @@ if not signals.empty:
     max_single_day_profit = total_target_dollars * (consistency_pct / 100.0)
     min_winning_days = int(np.ceil(100.0 / consistency_pct))
 
+    cap_usage = min(1.0, actual_profit / max_single_day_profit) if max_single_day_profit > 0 else 1.0
+    st.progress(cap_usage, text=f"This Trade's TP uses {(actual_profit / max_single_day_profit)*100:.0f}% of your ${max_single_day_profit:,.2f} daily profit cap")
+
+    cm1, cm2, cm3 = st.columns(3)
+    cm1.metric("Target Profit Goal", f"${total_target_dollars:,.2f}")
+    cm2.metric(f"Max Profit/Day ({consistency_pct:.0f}%)", f"${max_single_day_profit:,.2f}")
+    cm3.metric("Min Winning Days", f"{min_winning_days} days")
+
+    if actual_profit > max_single_day_profit:
+        safe_move = max_single_day_profit / (lot_size * 100.0)
+        capped_tp = round(entry + safe_move, 2) if sig_type == "BUY" else round(entry - safe_move, 2)
+        capped_lots = max(0.01, round(max_single_day_profit / (tp_distance * 100.0), 2))
+        st.warning(
+            f"⚠️ **CONSISTENCY CAP ALERT:** Full TP (+${actual_profit:,.2f}) exceeds your ${max_single_day_profit:,.2f} single-day limit! "
+            f"**What to do:** Either close early / set Take Profit at **${capped_tp:,.2f}**, OR lower your lot size to **{capped_lots:.2f} lots**."
+        )
+    else:
+        st.success(
+            f"✅ **CONSISTENCY SAFE:** Full TP (+${actual_profit:,.2f}) stays under your ${max_single_day_profit:,.2f} limit. "
+            f"**What to do:** Hold to full TP, then stop trading for the day if you hit it!"
+        )
+else:
+    st.info(f"No 13/21 EMA crossover found in the last 100 candles on {timeframe}.")
+
+# Build Live Candlestick Chart (Last 60 Candles)
+chart_df = df.tail(60)
+fig = go.Figure()
+
+fig.add_trace(
+    go.Candlestick(
+        x=chart_df.index,
+        open=chart_df["open"],
+        high=chart_df["high"],
+        low=chart_df["low"],
+        close=chart_df["close"],
+        name=f"XAU/USD ({timeframe})",
+    )
+)
+
+fig.add_trace(go.Scatter(x=chart_df.index, y=chart_df["EMA13"], line=dict(color="#00b4d8", width=1.5), name="EMA 13"))
+fig.add_trace(go.Scatter(x=chart_df.index, y=chart_df["EMA21"], line=dict(color="#ff9f1c", width=1.5), name="EMA 21"))
+
+if entry is not None:
+    fig.add_hline(y=entry, line_dash="solid", line_color="white", annotation_text="Entry", annotation_position="top left")
+    fig.add_hline(y=sl, line_dash="dash", line_color="#ff4d4d", annotation_text="Stop Loss", annotation_position="bottom left")
+    fig.add_hline(y=be, line_dash="dot", line_color="#ffd166", annotation_text="Break-Even", annotation_position="top right")
+    fig.add_hline(y=tp, line_dash="dash", line_color="#06d6a0", annotation_text="Take Profit", annotation_position="top left")
+    if reentry_price is not None:
+        fig.add_hline(y=reentry_price, line_dash="dashdot", line_color="#a855f7", annotation_text="Pullback Re-Entry", annotation_position="bottom right")
+
+fig.update_layout(
+    xaxis_rangeslider_visible=False,
+    height=450,
+    margin=dict(l=10, r=10, t=30, b=10),
+    template="plotly_dark",
+)
+
+st.plotly_chart(fig, use_container_width=True)
