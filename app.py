@@ -1,207 +1,110 @@
 import streamlit as st
-import requests
-import pandas as pd
+import streamlit.components.v1 as components
 import numpy as np
-import plotly.graph_objects as go
 
-st.set_page_config(page_title="XAUUSD Funded Signal Bot", layout="centered")
-st.title("🪙 Spot Gold (XAU/USD) Funded Signal App")
+st.set_page_config(page_title="XAUUSD Funded Dashboard", layout="wide")
+st.title("🪙 Spot Gold (XAU/USD) Funded Trading Dashboard")
 
-API_KEY = "d284f89894e04c2f83ab2b878052abc5"
+# Two-column layout: Live TradingView Spot XAUUSD Chart on Left, Funded Calculator on Right
+left_col, right_col = st.columns([1.4, 1])
 
-# Top Controls: Timeframe Selector & Refresh
-top1, top2 = st.columns([2, 1])
-with top1:
-    timeframe = st.selectbox("Chart Timeframe", ["15min", "5min", "1h", "4h"], index=0)
-with top2:
-    st.write("")
-    st.write("")
-    if st.button("🔄 Refresh Price", use_container_width=True):
-        st.rerun()
+with left_col:
+    st.subheader("📈 Live Spot Gold (OANDA:XAUUSD)")
+    tf_choice = st.selectbox("Select Chart Timeframe", ["15", "5", "60", "240"], format_func=lambda x: {"15": "15 Minutes", "5": "5 Minutes", "60": "1 Hour", "240": "4 Hours"}[x])
 
-# Fetch live Spot Gold (XAU/USD) candles from Twelve Data
-domain = ".".join(["api", "twelvedata", "com"])
-url = f"https://{domain}/time_series?symbol=XAU/USD&interval={timeframe}&outputsize=100&apikey={API_KEY}"
-res = requests.get(url).json()
+    # Official TradingView Live Spot XAUUSD Widget (Free, Unlimited, No API Key)
+    tv_html = f"""
+    <div class="tradingview-widget-container" style="height:560px;width:100%;">
+      <div id="tradingview_xauusd" style="height:560px;width:100%;"></div>
+      <script type="text/javascript" src="https://tradingview.com"></script>
+      <script type="text/javascript">
+      new TradingView.widget({{
+        "autosize": true,
+        "symbol": "OANDA:XAUUSD",
+        "interval": "{tf_choice}",
+        "timezone": "Etc/UTC",
+        "theme": "dark",
+        "style": "1",
+        "locale": "en",
+        "enable_publishing": false,
+        "hide_top_toolbar": false,
+        "save_image": false,
+        "studies": [
+          "MASimple@tv-basicstudies",
+          "MAExp@tv-basicstudies"
+        ],
+        "container_id": "tradingview_xauusd"
+      }});
+      </script>
+    </div>
+    """
+    components.html(tv_html, height=570)
+    st.caption("💡 Tip: Use the chart's ruler or crosshair to read your Entry & Stop Loss prices, then plug them into the calculator on the right.")
 
-if "values" not in res:
-    st.error(f"Data error: {res.get('message', 'Check your API key or wait 1 minute for rate limit.')}")
-    st.stop()
+with right_col:
+    st.subheader("🎯 Trade Setup & Re-Entry Check")
+    t1, t2, t3 = st.columns(3)
+    with t1:
+        direction = st.selectbox("Direction", ["BUY", "SELL"])
+    with t2:
+        entry = st.number_input("Entry Price ($)", min_value=100.0, value=3655.00, step=0.50, format="%.2f")
+    with t3:
+        sl = st.number_input("Stop Loss ($)", min_value=100.0, value=3644.00, step=0.50, format="%.2f")
 
-df = pd.DataFrame(res["values"])
-df["datetime"] = pd.to_datetime(df["datetime"])
-df = df.sort_values("datetime").set_index("datetime")
-for col in ["open", "high", "low", "close"]:
-    df[col] = df[col].astype(float)
+    sl_distance = abs(entry - sl)
 
-# Calculate 13 & 21 EMA + ATR
-df["EMA13"] = df["close"].ewm(span=13, adjust=False).mean()
-df["EMA21"] = df["close"].ewm(span=21, adjust=False).mean()
-df["TR"] = np.maximum(
-    df["high"] - df["low"],
-    np.maximum(abs(df["high"] - df["close"].shift(1)), abs(df["low"] - df["close"].shift(1))),
-)
-df["ATR"] = df["TR"].rolling(14).mean()
+    if sl_distance == 0:
+        st.error("Entry Price and Stop Loss cannot be the same.")
+        st.stop()
 
-# Find the most recent closed crossover signal
-closed_df = df.iloc[:-1].copy()
-closed_df["Signal"] = np.where(
-    (closed_df["EMA13"].shift(1) <= closed_df["EMA21"].shift(1)) & (closed_df["EMA13"] > closed_df["EMA21"]),
-    "BUY",
-    np.where(
-        (closed_df["EMA13"].shift(1) >= closed_df["EMA21"].shift(1)) & (closed_df["EMA13"] < closed_df["EMA21"]),
-        "SELL",
-        None,
-    ),
-)
-
-signals = closed_df.dropna(subset=["Signal"])
-current_price = float(df.iloc[-1]["close"])
-current_ema13 = float(df.iloc[-1]["EMA13"])
-current_ema21 = float(df.iloc[-1]["EMA21"])
-
-st.metric(f"Live Spot Gold (XAU/USD · {timeframe})", f"${current_price:,.2f}")
-st.divider()
-
-entry = sl = be = tp = reentry_price = None
-
-if not signals.empty:
-    last_sig = signals.iloc[-1]
-    sig_type = last_sig["Signal"]
-    sig_time = last_sig.name.strftime("%b %d, %H:%M UTC")
-    entry = float(last_sig["close"])
-    atr = float(last_sig["ATR"])
-
-    after_df = df.loc[last_sig.name :].iloc[1:]
-
-    if sig_type == "BUY":
-        sl = round(entry - (1.5 * atr), 2)
-        be = round(entry + (1.5 * atr), 2)
-        tp = round(entry + (3.0 * atr), 2)
-
-        hit_tp = not after_df.empty and after_df["high"].max() >= tp
-        hit_sl = not after_df.empty and after_df["low"].min() <= sl
-        hit_be = not after_df.empty and after_df["high"].max() >= be
-        trend_intact = current_ema13 > current_ema21
-
-        st.subheader(f"🟢 LAST SIGNAL: BUY (Triggered {sig_time})")
+    # Automatic Break-Even (1:1) & Take Profit (1:2) Calculation
+    if direction == "BUY":
+        be = round(entry + sl_distance, 2)
+        tp = round(entry + (2.0 * sl_distance), 2)
     else:
-        sl = round(entry + (1.5 * atr), 2)
-        be = round(entry - (1.5 * atr), 2)
-        tp = round(entry - (3.0 * atr), 2)
+        be = round(entry - sl_distance, 2)
+        tp = round(entry - (2.0 * sl_distance), 2)
 
-        hit_tp = not after_df.empty and after_df["low"].min() <= tp
-        hit_sl = not after_df.empty and after_df["high"].max() >= sl
-        hit_be = not after_df.empty and after_df["low"].min() <= be
-        trend_intact = current_ema13 < current_ema21
+    p1, p2, p3 = st.columns(3)
+    p1.metric("SL Distance", f"${sl_distance:.2f}")
+    p2.metric("Set BE At (1:1)", f"${be:,.2f}")
+    p3.metric("Take Profit (1:2)", f"${tp:,.2f}")
 
-        st.subheader(f"🔴 LAST SIGNAL: SELL (Triggered {sig_time})")
-
-    if hit_tp:
-        st.success("✅ TRADE COMPLETED: Take Profit (TP) was hit! Wait for the next crossover.")
-    elif hit_sl and not hit_be:
-        st.error("❌ TRADE CLOSED: Stop Loss (SL) was hit. Wait for the next crossover.")
-    elif hit_be:
-        st.warning(f"🛡️ ACTION: Break-Even Triggered! Move your Stop Loss to Entry (${entry:,.2f}).")
-    else:
-        st.info("⏳ TRADE ACTIVE: Waiting for price to reach Break-Even or Take Profit.")
-
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Entry Price", f"${entry:,.2f}")
-    col2.metric("Stop Loss (SL)", f"${sl:,.2f}")
-    col3.metric("Set BE At", f"${be:,.2f}")
-    col4.metric("Take Profit (TP)", f"${tp:,.2f}")
-
-    # Smart Re-Entry Advisor
+    # Funded Account Risk & Lot Size Guard
     st.divider()
-    st.subheader("🎯 Re-Entry Advisor (Is It Safe to Enter Late?)")
-
-    # Ideal pullback zone sits at the dynamic 13 EMA (or original entry if closer)
-    pullback_target = round((current_ema13 + entry) / 2.0, 2)
-    chase_buffer = 0.5 * atr
-
-    if hit_tp or (hit_sl and not hit_be) or not trend_intact:
-        st.error(
-            "🚫 **DO NOT RE-ENTER:** This setup is already finished or momentum has reversed (13/21 EMA trend broken). "
-            "**When to enter:** Wait patiently for the next fresh EMA crossover signal."
-        )
-    elif sig_type == "BUY":
-        if current_price <= entry + chase_buffer and current_price > sl + (0.3 * atr):
-            st.success(
-                f"✅ **SAFE TO ENTER NOW (${current_price:,.2f}):** Price is still right in the Buy zone and the 13/21 EMA uptrend is intact. "
-                f"Use Stop Loss at **${sl:,.2f}** and Take Profit at **${tp:,.2f}**."
-            )
-        elif current_price > entry + chase_buffer:
-            reentry_price = pullback_target
-            st.warning(
-                f"⏳ **DO NOT CHASE — WAIT FOR PULLBACK TO ${reentry_price:,.2f}:** Price has already jumped too high above entry. "
-                f"**When to enter:** Set a Buy Limit or wait for candles to dip back down to **${reentry_price:,.2f}** (near the 13 EMA) while staying above SL (**${sl:,.2f}**)."
-            )
-        else:
-            st.error(
-                f"⚠️ **UNSAFE — TOO CLOSE TO STOP LOSS:** Price (${current_price:,.2f}) has dropped dangerously close to SL (${sl:,.2f}). "
-                f"**When to enter:** Wait for price to bounce back above **${entry:,.2f}** before considering a re-entry."
-            )
-    else:  # SELL
-        if current_price >= entry - chase_buffer and current_price < sl - (0.3 * atr):
-            st.success(
-                f"✅ **SAFE TO ENTER NOW (${current_price:,.2f}):** Price is still right in the Sell zone and the 13/21 EMA downtrend is intact. "
-                f"Use Stop Loss at **${sl:,.2f}** and Take Profit at **${tp:,.2f}**."
-            )
-        elif current_price < entry - chase_buffer:
-            reentry_price = pullback_target
-            st.warning(
-                f"⏳ **DO NOT CHASE — WAIT FOR PULLBACK TO ${reentry_price:,.2f}:** Price has already dropped too far below entry. "
-                f"**When to enter:** Set a Sell Limit or wait for candles to bounce back up to **${reentry_price:,.2f}** (near the 13 EMA) while staying below SL (**${sl:,.2f}**)."
-            )
-        else:
-            st.error(
-                f"⚠️ **UNSAFE — TOO CLOSE TO STOP LOSS:** Price (${current_price:,.2f}) has pushed dangerously close to SL (${sl:,.2f}). "
-                f"**When to enter:** Wait for price to reject back below **${entry:,.2f}** before considering a re-entry."
-            )
-
-    # Prop Firm / Funded Account Risk & Lot Size Guard
-    st.divider()
-    st.subheader("🛡️ Funded Account Risk & Lot Size Guard")
+    st.subheader("🛡️ Funded Account Risk Guard")
 
     f1, f2, f3 = st.columns(3)
     with f1:
         balance = st.number_input("Funded Balance ($)", min_value=100.0, value=10000.0, step=1000.0)
     with f2:
-        daily_dd_pct = st.number_input("Max Daily Drawdown (%)", min_value=1.0, max_value=15.0, value=5.0, step=0.5)
+        daily_dd_pct = st.number_input("Max Daily DD (%)", min_value=1.0, max_value=15.0, value=3.0, step=0.5)
     with f3:
-        risk_pct = st.number_input("Risk Per Trade (%)", min_value=0.1, max_value=5.0, value=1.0, step=0.25)
-
-    sl_distance = abs(entry - sl)
-    tp_distance = abs(tp - entry)
+        risk_pct = st.number_input("Risk Per Trade (%)", min_value=0.1, max_value=5.0, value=0.5, step=0.25)
 
     max_daily_loss = balance * (daily_dd_pct / 100.0)
     target_risk_dollars = balance * (risk_pct / 100.0)
 
-    # Standard XAUUSD contract: 1.00 lot = 100 oz ($100 per $1 move)
-    raw_lots = target_risk_dollars / (sl_distance * 100.0) if sl_distance > 0 else 0.01
+    # Standard XAUUSD: 1.00 lot = 100 oz ($100 per $1 move)
+    raw_lots = target_risk_dollars / (sl_distance * 100.0)
     lot_size = max(0.01, round(raw_lots, 2))
 
     actual_loss = round(lot_size * sl_distance * 100.0, 2)
-    actual_profit = round(lot_size * tp_distance * 100.0, 2)
+    actual_profit = round(lot_size * (2.0 * sl_distance) * 100.0, 2)
     trades_to_breach = int(max_daily_loss // actual_loss) if actual_loss > 0 else 0
     pct_of_daily_dd = (actual_loss / max_daily_loss * 100.0) if max_daily_loss > 0 else 100.0
 
     m1, m2, m3 = st.columns(3)
     m1.metric("Safe Lot Size", f"{lot_size:.2f} lots")
     m2.metric("Trade Risk ($)", f"-${actual_loss:,.2f}", f"{pct_of_daily_dd:.0f}% of Daily Limit", delta_color="inverse")
-    m3.metric("Target Profit ($)", f"+${actual_profit:,.2f}", f"+{(actual_profit/balance)*100:.2f}% Account")
-
-    d1, d2 = st.columns(2)
-    d1.metric("Max Daily Loss Limit", f"${max_daily_loss:,.2f}")
-    d2.metric("Losses Before Daily Breach", f"{trades_to_breach} trades")
+    m3.metric("Full TP Profit ($)", f"+${actual_profit:,.2f}")
 
     if actual_loss >= max_daily_loss:
-        st.error("🚨 DANGER: One Stop Loss at this lot size will breach your entire Daily Drawdown limit! Do NOT take this trade.")
+        st.error(f"🚨 DANGER: One loss breaches your ${max_daily_loss:,.2f} Daily Limit!")
     elif pct_of_daily_dd > 50:
-        st.warning("⚠️ HIGH RISK: This single trade risks over 50% of your daily drawdown limit. Consider lowering your risk %.")
+        st.warning(f"⚠️ HIGH RISK: Uses {pct_of_daily_dd:.0f}% of your ${max_daily_loss:,.2f} daily limit.")
     else:
-        st.success(f"✅ FUNDED SAFE: You can lose {trades_to_breach} trades in a row today before hitting your {daily_dd_pct}% daily drawdown limit.")
+        st.success(f"✅ SAFE: {trades_to_breach} losses allowed before hitting ${max_daily_loss:,.2f} daily limit.")
 
     # Consistency Rule Meter
     st.divider()
@@ -211,10 +114,24 @@ if not signals.empty:
     with c1:
         consistency_pct = st.number_input("Consistency Rule (%)", min_value=5.0, max_value=100.0, value=20.0, step=5.0)
     with c2:
-        target_profit_pct = st.number_input("Challenge / Payout Target (%)", min_value=1.0, max_value=50.0, value=8.0, step=1.0)
+        target_profit_pct = st.number_input("Profit Target (%)", min_value=1.0, max_value=50.0, value=5.0, step=1.0)
 
     total_target_dollars = balance * (target_profit_pct / 100.0)
     max_single_day_profit = total_target_dollars * (consistency_pct / 100.0)
-    min_winning_days = int(np.ceil(100.0 / consistency_pct))
 
     cap_usage = min(1.0, actual_profit / max_single_day_profit) if max_single_day_profit > 0 else 1.0
+    st.progress(cap_usage, text=f"TP uses {(actual_profit / max_single_day_profit)*100:.0f}% of your ${max_single_day_profit:,.2f} daily profit cap")
+
+    if actual_profit > max_single_day_profit:
+        safe_move = max_single_day_profit / (lot_size * 100.0)
+        capped_tp = round(entry + safe_move, 2) if direction == "BUY" else round(entry - safe_move, 2)
+        capped_lots = max(0.01, round(max_single_day_profit / ((2.0 * sl_distance) * 100.0), 2))
+        st.warning(
+            f"⚠️ **CONSISTENCY CAP EXCEEDED:** Full TP (+${actual_profit:,.2f}) breaks your **${max_single_day_profit:,.2f}** single-day limit! "
+            f"Either take profit early at **${capped_tp:,.2f}**, OR drop lot size to **{capped_lots:.2f} lots**."
+        )
+    else:
+        st.success(
+            f"✅ **CONSISTENCY SAFE:** Full TP (+${actual_profit:,.2f}) stays under your **${max_single_day_profit:,.2f}** cap. "
+            f"Hold to TP, then stop trading for the day!"
+        )
