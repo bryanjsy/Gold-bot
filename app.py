@@ -13,7 +13,8 @@ if st.button("🔄 Refresh Live Price"):
     st.rerun()
 
 # Fetch live Spot Gold (XAU/USD) 15m candles from Twelve Data
-url = f"https://twelvedata.com{API_KEY}"
+domain = ".".join(["api", "twelvedata", "com"])
+url = f"https://{domain}/time_series?symbol=XAU/USD&interval=15min&outputsize=100&apikey={API_KEY}"
 res = requests.get(url).json()
 
 if "values" not in res:
